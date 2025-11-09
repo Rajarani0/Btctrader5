@@ -1,0 +1,384 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI - Fresh S&D Zones (BTC/USDT) – TradingView Chart with Telegram Alerts</title>
+  <script src="https://unpkg.com/lightweight-charts@4.1.2/dist/lightweight-charts.standalone.production.js"></script>
+  <style>
+    body,html{margin:0;padding:0;height:100%;font-family:Arial,Helvetica,sans-serif;background:#0e0e10;color:#ddd}
+    #chart{width:100%;height:100vh}
+    .zone-label{position:absolute;pointer-events:none;font-size:12px;padding:2px 4px;border-radius:3px}
+    .demand{background:#00c853aa;color:#fff}
+    .supply{background:#ff1744aa;color:#fff}
+    #status{position:absolute;top:10px;left:10px;background:#1e1e1e;padding:6px 10px;border-radius:4px;font-size:13px}
+    #telegram-setup{position:absolute;top:10px;right:10px;background:#1e1e1e;padding:10px;border-radius:4px;font-size:12px;max-width:300px}
+    #telegram-setup input{width:100%;margin-bottom:5px;padding:4px;background:#333;color:#ddd;border:1px solid #555}
+    #telegram-setup button{padding:4px 8px;background:#00c853;color:#000;border:none;border-radius:3px;cursor:pointer}
+  </style>
+</head>
+<body>
+
+<div id="status">Connecting to Binance…</div>
+<div id="telegram-setup">
+  <h4>Telegram Setup (Required for Alerts)</h4>
+  <input id="bot-token" placeholder="Bot Token (8205389524:AAHklbrn4KgVQvn_rrHeWhZuFNILH9p3XHw)" />
+  <input id="chat-id" placeholder="Chat ID (1349670684or @yourchannel)" />
+  <button onclick="setupTelegram()">Save & Enable Alerts</button>
+  <div id="tg-status" style="font-size:10px;color:#00c853;margin-top:5px">Not configured</div>
+</div>
+<div id="chart"></div>
+
+<script>
+/* ==============================================================
+   CONFIG – SAME AS YOUR PINE SCRIPT (tuned for BTC/USDT)
+   ============================================================== */
+const CONFIG = {
+  tuning: 7,                     // look-back for breakout
+  mitPct: 1.0,                   // 100% close engulf (change to 0.75/0.5 if you want)
+  minZonePips: 1.5,              // min height in USD (BTC ≈ $0.01 per pip)
+  freshnessBars: 60,
+  extendRightBars: 120,
+  useVolumeFilter: true,
+  volumeMultiplier: 1.4,
+  showStrength: true,
+  pip: 0.01                      // 1 pip = $0.01 for BTC/USDT
+};
+
+/* ==============================================================
+   TELEGRAM CONFIG
+   ============================================================== */
+let telegramBotToken = '';
+let telegramChatId = '';
+let telegramEnabled = false;
+
+/* ==============================================================
+   CHART INITIALISATION
+   ============================================================== */
+const chart = LightweightCharts.createChart(document.getElementById('chart'), {
+  width: window.innerWidth,
+  height: window.innerHeight,
+  layout: { backgroundColor: '#0e0e10', textColor: '#ddd' },
+  grid: { vertLines: { color: '#2b2b2b' }, horzLines: { color: '#2b2b2b' } },
+  crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
+  rightPriceScale: { borderColor: '#555' },
+  timeScale: { borderColor: '#555', timeVisible: true, secondsVisible: false }
+});
+
+const candleSeries = chart.addCandlestickSeries({
+  upColor: '#00c853', downColor: '#ff1744',
+  wickUpColor: '#00c853', wickDownColor: '#ff1744'
+});
+
+/* ==============================================================
+   STATE (zones, arrays, SMA)
+   ============================================================== */
+let zones = [];          // {id, top, bot, isSup, strength, startBar, rect, label}
+let volSMA = 0;
+let volArray = [];       // last 20 volumes for SMA
+let lastBarIndex = 0;
+
+/* ==============================================================
+   HELPERS
+   ============================================================== */
+const pip = CONFIG.pip;
+const minZoneHeight = CONFIG.minZonePips * pip;
+
+function zoneStrength(top, bot) {
+  const pips = (top - bot) / pip;
+  return pips >= 4 ? 3 : pips >= 2.5 ? 2 : 1;
+}
+function highVolume(vol) {
+  if (!CONFIG.useVolumeFilter) return true;
+  return vol > volSMA * CONFIG.volumeMultiplier;
+}
+
+/* ---------- FIND LAST STRONG CANDLE ---------- */
+function findLastBear(lookback, data) {
+  for (let i = 1; i <= lookback; i++) {
+    const c = data[data.length - i];
+    if (!c) break;
+    const body = Math.abs(c.close - c.open);
+    const range = c.high - c.low;
+    if (c.close < c.open && body >= range * 0.6) return i;
+  }
+  return null;
+}
+function findLastBull(lookback, data) {
+  for (let i = 1; i <= lookback; i++) {
+    const c = data[data.length - i];
+    if (!c) break;
+    const body = Math.abs(c.close - c.open);
+    const range = c.high - c.low;
+    if (c.close > c.open && body >= range * 0.6) return i;
+  }
+  return null;
+}
+
+/* ---------- CREATE ZONE ---------- */
+let zoneId = 0;
+function createZone(top, bot, isSup, strength, startBar) {
+  if (bot >= top || (top - bot) < minZoneHeight) return null;
+
+  const color = isSup ? '#ff1744' : '#00c853';      // red = supply, green = demand
+  const bgcolor = isSup ? '#ff174433' : '#00c85333';
+  const txt = CONFIG.showStrength
+    ? (isSup ? `S${strength}` : `D${strength}`)
+    : (isSup ? 'S' : 'D');
+
+  // Rectangle (zone box)
+  const timeLeft = startBar + CONFIG.extendRightBars;
+  const rectOptions = {
+    timeLeft: startBar,
+    timeRight: timeLeft,
+    top,
+    bottom: bot,
+    backgroundColor: bgcolor,
+    borderColor: color,
+    borderWidth: 1
+  };
+  const rect = candleSeries.createPriceLine(rectOptions);  // Note: Using price line for rectangle-like, but for true rect use chart.addArea or custom
+
+  // Label
+  const labelOptions = {
+    text: txt,
+    color: '#fff',
+    backgroundColor: color,
+    xLoc: LightweightCharts.HorizontalAlignment.Left,
+    yLoc: isSup ? bot : top,
+    x: startBar + 2,
+    size: 11
+  };
+  const label = chart.addPointMarker(startBar, (isSup ? bot : top), labelOptions);  // Simplified label
+
+  const z = {
+    id: ++zoneId,
+    top, bot, isSup, strength,
+    startBar,
+    rect, label,
+    active: true
+  };
+  zones.push(z);
+  console.log(`${isSup ? 'SUPPLY' : 'DEMAND'} zone #${z.id} created @ ${startBar}`);
+
+  // Telegram Alert
+  if (telegramEnabled) {
+    const zoneType = isSup ? 'SUPPLY (SELL)' : 'DEMAND (BUY)';
+    const msg = `🚨 BTC/USDT Alert!\nNew ${zoneType} Zone Created\nStrength: ${strength}\nPrice Range: $${bot.toFixed(2)} - $${top.toFixed(2)}\nTime: ${new Date().toLocaleString()}`;
+    sendTelegramMessage(msg);
+  }
+
+  return z;
+}
+
+/* ---------- REMOVE ZONE ---------- */
+function deleteZone(z) {
+  // Clean up rect and label (simplified)
+  if (z.rect) chart.remove(z.rect);
+  if (z.label) chart.remove(z.label);
+  z.active = false;
+}
+
+/* ---------- MITIGATION / TOUCH CHECK ---------- */
+function checkZones(currentBar, data) {
+  const H1 = currentBar.high, L1 = currentBar.low, C1 = currentBar.close;
+  const barIdx = lastBarIndex;
+
+  for (let i = zones.length - 1; i >= 0; i--) {
+    const z = zones[i];
+    if (!z.active) continue;
+
+    const top = z.top, bot = z.bot, sup = z.isSup, start = z.startBar;
+    const H = top - bot;
+    const th = sup ? bot + H * CONFIG.mitPct : top - H * CONFIG.mitPct;
+
+    // ---- Freshness (untouched for N bars) ----
+    let touched = false;
+    for (let j = 1; j <= CONFIG.freshnessBars; j++) {
+      const pastIdx = barIdx - j;
+      if (pastIdx <= start) break;
+      const pastCandleIndex = data.findIndex(d => d.time === pastIdx);
+      if (pastCandleIndex !== -1) {
+        const past = data[pastCandleIndex];
+        if (past.high >= bot && past.low <= top) { touched = true; break; }
+      }
+    }
+
+    // ---- Mitigation ----
+    let mitigated = false;
+    if (!sup) { // demand
+      mitigated = (C1 <= th);  // Simplified to close for now
+    } else {    // supply
+      mitigated = (C1 >= th);
+    }
+
+    if (touched || mitigated) {
+      const reason = touched ? 'touched' : 'mitigated';
+      console.warn(`${sup ? 'SUPPLY' : 'DEMAND'} #${z.id} ${reason} → removed`);
+
+      // Telegram Alert for Mitigation
+      if (telegramEnabled) {
+        const zoneType = sup ? 'SUPPLY' : 'DEMAND';
+        const msg = `⚠️ BTC/USDT Update!\n${zoneType} Zone #${z.id} ${reason.toUpperCase()}!\nRange was: $${bot.toFixed(2)} - $${top.toFixed(2)}\nTime: ${new Date().toLocaleString()}`;
+        sendTelegramMessage(msg);
+      }
+
+      deleteZone(z);
+      zones.splice(i, 1);
+    }
+  }
+}
+
+/* ---------- CLEANUP OLD ZONES (keep <80) ---------- */
+function cleanupOld() {
+  while (zones.length > 80) {
+    const oldest = zones.shift();
+    if (oldest.active) deleteZone(oldest);
+  }
+}
+
+/* ==============================================================
+   TELEGRAM FUNCTIONS
+   ============================================================== */
+function setupTelegram() {
+  telegramBotToken = document.getElementById('bot-token').value.trim();
+  telegramChatId = document.getElementById('chat-id').value.trim();
+  if (telegramBotToken && telegramChatId) {
+    telegramEnabled = true;
+    document.getElementById('tg-status').innerText = 'Enabled! Alerts active.';
+    document.getElementById('tg-status').style.color = '#00c853';
+    console.log('Telegram bot configured successfully.');
+  } else {
+    alert('Please enter both Bot Token and Chat ID.');
+  }
+}
+
+function sendTelegramMessage(message) {
+  if (!telegramEnabled) return;
+
+  const url = `https://api.telegram.org/bot${telegramBotToken}/sendMessage`;
+  const params = new URLSearchParams({
+    chat_id: telegramChatId,
+    text: message,
+    parse_mode: 'HTML'
+  });
+
+  fetch(`${url}?${params}`)
+    .then(response => response.json())
+    .then(data => {
+      if (data.ok) {
+        console.log('Telegram message sent:', message);
+      } else {
+        console.error('Telegram error:', data);
+      }
+    })
+    .catch(err => console.error('Telegram send error:', err));
+}
+
+/* ==============================================================
+   BINANCE WEBSOCKET – BTC/USDT 1h candles
+   ============================================================== */
+const symbol = 'btcusdt';
+const interval = '1h';
+const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${symbol}@kline_${interval}`);
+
+let candles = [];                // all received candles (time = bar_index)
+let pending = null;              // current forming candle
+
+ws.onmessage = msg => {
+  const data = JSON.parse(msg.data);
+  if (data.e !== 'kline') return;
+
+  const k = data.k;
+  if (!k.x) {                     // still forming
+    pending = {
+      time: k.t / 1000,
+      open: parseFloat(k.o),
+      high: parseFloat(k.h),
+      low: parseFloat(k.l),
+      close: parseFloat(k.c),
+      volume: parseFloat(k.v)
+    };
+    return;
+  }
+
+  // ----- CLOSED CANDLE -----
+  const closed = {
+    time: Math.floor(k.t / 1000 / 3600) * 3600,  // Simplified time to hours
+    open: parseFloat(k.o),
+    high: parseFloat(k.h),
+    low: parseFloat(k.l),
+    close: parseFloat(k.c),
+    volume: parseFloat(k.v)
+  };
+
+  // Use index as bar_index
+  closed.barIndex = candles.length;
+  candles.push(closed);
+  lastBarIndex = closed.barIndex;
+
+  // ----- UPDATE SMA(20) -----
+  volArray.push(closed.volume);
+  if (volArray.length > 20) volArray.shift();
+  volSMA = volArray.reduce((a,b)=>a+b,0) / volArray.length;
+
+  // ----- DRAW CANDLE -----
+  candleSeries.update(closed);
+
+  // ----- BREAKOUT DETECTION -----
+  if (candles.length < CONFIG.tuning + 1) return;
+  const look = CONFIG.tuning;
+  const recentCandles = candles.slice(-look-1, -1);
+  const highN = Math.max(...recentCandles.map(c=>c.high));
+  const lowN  = Math.min(...recentCandles.map(c=>c.low));
+
+  const breakoutUp   = closed.close > highN && highVolume(closed.volume);
+  const breakoutDown = closed.close < lowN  && highVolume(closed.volume);
+
+  // ----- CREATE NEW ZONES -----
+  let lookbackBars = Math.max(100, CONFIG.tuning*8);
+  if (breakoutUp && candles.length > lookbackBars) {
+    const lb = findLastBear(lookbackBars, candles);
+    if (lb) {
+      const c = candles[candles.length - 1 - lb];
+      const top = Math.max(c.open, c.close);
+      const bot = Math.min(c.open, c.close);
+      const str = zoneStrength(top, bot);
+      createZone(top, bot, false, str, lastBarIndex);   // false = demand (BUY)
+    }
+  }
+
+  if (breakoutDown && candles.length > lookbackBars) {
+    const lb = findLastBull(lookbackBars, candles);
+    if (lb) {
+      const c = candles[candles.length - 1 - lb];
+      const top = Math.max(c.open, c.close);
+      const bot = Math.min(c.open, c.close);
+      const str = zoneStrength(top, bot);
+      createZone(top, bot, true, str, lastBarIndex);    // true = supply (SELL)
+    }
+  }
+
+  // ----- CHECK EXISTING ZONES -----
+  checkZones(closed, candles);
+  cleanupOld();
+
+  // ----- STATUS -----
+  const activeZones = zones.filter(z=>z.active).length;
+  document.getElementById('status').innerText =
+    `Bars: ${candles.length} | Vol SMA: ${volSMA.toFixed(0)} | Active Zones: ${activeZones} | TG: ${telegramEnabled ? 'ON' : 'OFF'}`;
+};
+
+ws.onopen = () => {
+  console.log('Binance WS open');
+  document.getElementById('status').innerText = 'Connected! Loading data...';
+};
+ws.onerror = e => console.error(e);
+ws.onclose = () => console.log('Binance WS closed');
+
+/* ==============================================================
+   RESIZE HANDLER
+   ============================================================== */
+window.addEventListener('resize', () => chart.applyOptions({width:window.innerWidth, height:window.innerHeight}));
+</script>
+</body>
+</html>
